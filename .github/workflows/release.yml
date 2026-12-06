@@ -16,14 +16,14 @@ jobs:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-49
       options: --privileged
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: flathub-infra/flatpak-github-actions/flatpak-builder@master
         with:
           bundle: kara-dm-linux-x86_64.flatpak
           manifest-path: packaging/flatpak/io.github.kamisama_v0.KaraDM.yml
           cache-key: flatpak-builder-${{ github.sha }}
           upload-artifact: false
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-flatpak
           path: kara-dm-linux-x86_64.flatpak
@@ -35,7 +35,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Antarmuka iced: cukup toolchain Rust MSVC bawaan runner, tanpa MSYS2/GTK.
       - name: Build
         run: cargo build --release --locked
@@ -93,7 +93,7 @@ jobs:
           choco install innosetup -y --no-progress
           $v = "${{ github.ref_name }}".TrimStart("v")
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$v" packaging\windows\kara-dm.iss
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: |
@@ -107,8 +107,8 @@ jobs:
       run:
         working-directory: extension
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - run: node --test test/*.test.js && node build.mjs
@@ -117,7 +117,7 @@ jobs:
           v=$(node -p 'require("./manifest.base.json").version')
           (cd dist/chromium && zip -qr "../../kara-dm-extension-$v-chromium.zip" .)
           (cd dist/firefox && zip -qr "../../kara-dm-extension-$v-firefox-unsigned.zip" .)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: extension
           path: extension/*.zip
@@ -128,8 +128,8 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -138,7 +138,7 @@ jobs:
           v="${GITHUB_REF_NAME#v}"
           awk -v v="$v" '$0 ~ "^## \\[?"v"\\]?" {on=1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
           cat notes.md
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           body_path: notes.md
           files: artifacts/*
