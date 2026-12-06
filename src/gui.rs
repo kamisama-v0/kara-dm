@@ -11,7 +11,7 @@ use crate::tray::{Tray, TrayAction};
 use crate::{platform, protocol};
 use iced::widget::{
     button, center, column, container, mouse_area, opaque, progress_bar, responsive, row, scrollable, slider, space,
-    stack, text, text_input, toggler, tooltip,
+    stack, text, text_editor, text_input, toggler, tooltip,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Event, Font, Length, Padding, Point, Shadow, Subscription, Task,
@@ -262,9 +262,18 @@ fn meta(it: &Item) -> String {
         Status::Waiting => format!("Queued  ·  {}", of(it.done, it.size)),
         Status::Paused => format!("Paused  ·  {}", of(it.done, it.size)),
         Status::Merging => "Merging video and audio…".into(),
+        Status::Extracting => "Extracting…".into(),
         Status::Complete => {
             let host = protocol::url_host(&it.url).trim_start_matches("www.").to_string();
-            format!("{}  ·  {}  ·  {}", model::fmt_size(it.size), model::fmt_date(it.finished.max(it.added)), host)
+            let line =
+                format!("{}  ·  {}  ·  {}", model::fmt_size(it.size), model::fmt_date(it.finished.max(it.added)), host);
+            if !it.error.is_empty() {
+                format!("{line}  ·  {}", it.error)
+            } else if !it.extracted.is_empty() {
+                format!("{line}  ·  extracted")
+            } else {
+                line
+            }
         }
         Status::Error => it.error.clone(),
     }
@@ -279,9 +288,11 @@ enum Win {
 }
 
 enum Modal {
-    Add(String),
+    /// URL dan checksum (opsional).
+    Add(String, String),
     Remove(Vec<String>),
-    Settings(Box<Settings>, String),
+    /// Pengaturan yang sedang diubah, isi kolom batas kecepatan, dan daftar password arsip (satu per baris).
+    Settings(Box<Settings>, String, text_editor::Content),
     About,
     Message(String, String),
 }
@@ -319,6 +330,7 @@ pub struct Gui {
 pub enum SettingsTab {
     Downloads,
     Browser,
+    Archives,
     General,
 }
 
@@ -343,6 +355,7 @@ pub enum Msg {
     AskRemove,
     OpenSelected,
     FolderSelected,
+    Extract(String),
     CopyUrl,
     ShowMore,
     OpenDownloadDir,
@@ -355,12 +368,14 @@ pub enum Msg {
     // dialog
     CloseModal,
     AddText(String),
+    AddChecksum(String),
     AddPasted(Option<String>),
     AddConfirm,
     RemoveConfirm(bool),
     SetConnections(u32),
     SetConcurrent(u32),
     SetSpeed(String),
+    Passwords(text_editor::Action),
     SetToggle(&'static str, bool),
     PickFolder,
     FolderPicked(Option<std::path::PathBuf>),
@@ -531,7 +546,11 @@ impl Gui {
         self.popup = None;
         let s = self.engine.settings.clone();
         let speed = s.speed_limit_kib.to_string();
-        self.modal = Some(Modal::Settings(Box::new(s), speed));
+        let passwords = text_editor::Content::with_text(&s.extract_passwords.join(
+            "
+",
+        ));
+        self.modal = Some(Modal::Settings(Box::new(s), speed, passwords));
     }
 
     // ---------- update ----------
@@ -666,6 +685,17 @@ impl Gui {
                 }
                 Task::none()
             }
+            Msg::Extract(id) => {
+                self.popup = None;
+                self.engine.extract(&id);
+                Task::none()
+            }
+            Msg::Passwords(action) => {
+                if let Some(Modal::Settings(_, _, p)) = &mut self.modal {
+                    p.perform(action);
+                }
+                Task::none()
+            }
             Msg::FolderSelected => {
                 self.popup = None;
                 if let Some(id) = self.selection().first() {
@@ -720,13 +750,19 @@ impl Gui {
                 Task::none()
             }
             Msg::AddText(t) => {
-                if let Some(Modal::Add(s)) = &mut self.modal {
+                if let Some(Modal::Add(s, _)) = &mut self.modal {
                     *s = t;
                 }
                 Task::none()
             }
+            Msg::AddChecksum(t) => {
+                if let Some(Modal::Add(_, c)) = &mut self.modal {
+                    *c = t;
+                }
+                Task::none()
+            }
             Msg::AddPasted(t) => {
-                if let (Some(Modal::Add(s)), Some(t)) = (&mut self.modal, t)
+                if let (Some(Modal::Add(s, _)), Some(t)) = (&mut self.modal, t)
                     && s.is_empty()
                     && protocol::valid_url(t.trim())
                 {
@@ -735,13 +771,17 @@ impl Gui {
                 Task::none()
             }
             Msg::AddConfirm => {
-                if let Some(Modal::Add(url)) = &self.modal {
-                    match protocol::Request::from_url(url) {
+                if let Some(Modal::Add(url, checksum)) = &self.modal {
+                    let req = protocol::Request::from_url(url).map_err(|e| ("Invalid URL", e)).and_then(|mut r| {
+                        r.checksum = model::parse_checksum(checksum).map_err(|e| ("Invalid checksum", e))?;
+                        Ok(r)
+                    });
+                    match req {
                         Ok(req) => {
                             self.engine.add(req, false);
                             self.modal = None;
                         }
-                        Err(e) => self.modal = Some(Modal::Message("Invalid URL".into(), e)),
+                        Err((title, e)) => self.modal = Some(Modal::Message(title.into(), e)),
                     }
                 }
                 Task::none()
@@ -766,6 +806,7 @@ impl Gui {
                 "notify" => s.notify = v,
                 "updates" => s.check_updates = v,
                 "hw" => s.hardware_acceleration = v,
+                "extract" => s.auto_extract = v,
                 _ => {}
             }),
             Msg::PickFolder => Task::perform(
@@ -846,16 +887,18 @@ impl Gui {
     }
 
     fn save_settings(&mut self) {
-        if let Some(Modal::Settings(s, speed)) = self.modal.take() {
+        if let Some(Modal::Settings(s, speed, passwords)) = self.modal.take() {
             let mut s = *s;
             s.speed_limit_kib = speed.parse().unwrap_or(0);
+            s.extract_passwords =
+                passwords.text().lines().map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect();
             self.engine.apply_settings(s);
         }
     }
 
     fn show_add(&mut self) -> Task<Msg> {
         self.popup = None;
-        self.modal = Some(Modal::Add(String::new()));
+        self.modal = Some(Modal::Add(String::new(), String::new()));
         Task::batch([
             iced::clipboard::read().map(Msg::AddPasted),
             iced::widget::operation::focus(iced::widget::Id::new("add-url")),
@@ -872,7 +915,7 @@ impl Gui {
     }
 
     fn edit_settings(&mut self, f: impl FnOnce(&mut Settings, &mut String)) -> Task<Msg> {
-        if let Some(Modal::Settings(s, speed)) = &mut self.modal {
+        if let Some(Modal::Settings(s, speed, _)) = &mut self.modal {
             f(s, speed);
         }
         Task::none()
@@ -1170,7 +1213,7 @@ impl Gui {
                 Status::Paused => r = r.push(icon_button(ic::PLAY, "Resume", Msg::ResumeItem(id.clone()))),
                 Status::Error => r = r.push(icon_button(ic::RETRY, "Try again", Msg::ResumeItem(id.clone()))),
                 Status::Complete => r = r.push(icon_button(ic::OPEN, "Open", Msg::OpenFile(id.clone()))),
-                Status::Merging => {}
+                Status::Merging | Status::Extracting => {}
             }
             r = r.push(icon_button(ic::FOLDER, "Show in folder", Msg::OpenFolder(id.clone())));
             r.into()
@@ -1313,6 +1356,14 @@ impl Gui {
                     n += 1.0;
                     col = col.push(menu_item(ic::FOLDER, "Show in folder", Msg::FolderSelected, false));
                 }
+                if one
+                    && let Some(it) = self.engine.item(&sel[0])
+                    && it.status == Status::Complete
+                    && crate::extract::archive_of(&it.name).is_some()
+                {
+                    n += 1.0;
+                    col = col.push(menu_item(ic::ZIP, "Extract", Msg::Extract(sel[0].clone()), false));
+                }
                 if has(|s| matches!(s, Status::Active | Status::Waiting)) {
                     n += 1.0;
                     col = col.push(menu_item(ic::PAUSE, "Pause", Msg::Pause, false));
@@ -1340,12 +1391,17 @@ impl Gui {
             r.into()
         };
         let card: Element<'a, Msg> = match m {
-            Modal::Add(url) => column![
+            Modal::Add(url, checksum) => column![
                 title("Add download"),
                 sub("Paste a link to a file, a video page or an .m3u8 stream."),
                 text_input("https://", url)
                     .id(iced::widget::Id::new("add-url"))
                     .on_input(Msg::AddText)
+                    .on_submit(Msg::AddConfirm)
+                    .padding(10)
+                    .size(14),
+                text_input("Checksum (optional): MD5, SHA-1 or SHA-256", checksum)
+                    .on_input(Msg::AddChecksum)
                     .on_submit(Msg::AddConfirm)
                     .padding(10)
                     .size(14),
@@ -1384,7 +1440,7 @@ impl Gui {
                 .width(500)
                 .into()
             }
-            Modal::Settings(s, speed) => self.settings_view(s, speed),
+            Modal::Settings(s, speed, passwords) => self.settings_view(s, speed, passwords),
             Modal::About => column![
                 row![icon(ic::DOWNLOAD, 28).color(ACCENT), title("Kara Download Manager")]
                     .spacing(12)
@@ -1425,7 +1481,12 @@ impl Gui {
         )
     }
 
-    fn settings_view<'a>(&'a self, s: &'a Settings, speed: &'a str) -> Element<'a, Msg> {
+    fn settings_view<'a>(
+        &'a self,
+        s: &'a Settings,
+        speed: &'a str,
+        passwords: &'a text_editor::Content,
+    ) -> Element<'a, Msg> {
         let line = |title: &'a str, note: &'a str, control: Element<'a, Msg>| -> Element<'a, Msg> {
             let mut label = column![text(title).size(14)].spacing(2).width(Length::Fill);
             if !note.is_empty() {
@@ -1477,6 +1538,7 @@ impl Gui {
         let tabs = row![
             tab(SettingsTab::Downloads, ic::DOWNLOAD, "Downloads"),
             tab(SettingsTab::Browser, ic::GLOBE, "Browser"),
+            tab(SettingsTab::Archives, ic::ZIP, "Archives"),
             tab(SettingsTab::General, ic::GEAR, "General"),
         ]
         .spacing(4);
@@ -1543,6 +1605,33 @@ impl Gui {
                     ),
                 ],
             ),
+            SettingsTab::Archives => column![
+                group(
+                    "Archives",
+                    vec![line(
+                        "Extract archives when they finish",
+                        if crate::extract::seven_zip().is_some() {
+                            "zip, 7z, rar, tar and multi-part sets, next to the archive (kept)"
+                        } else {
+                            "Needs 7-Zip, which was not found on this computer"
+                        },
+                        switch("extract", s.auto_extract),
+                    )],
+                ),
+                column![
+                    text("Passwords to try").size(14).font(STRONG),
+                    sub("One per line, for encrypted archives. Stored only on this computer."),
+                    text_editor(passwords)
+                        .on_action(Msg::Passwords)
+                        .placeholder("password")
+                        .height(88)
+                        .padding(8)
+                        .size(14),
+                ]
+                .spacing(6),
+            ]
+            .spacing(18)
+            .into(),
             SettingsTab::General => column![
                 group(
                     "Appearance",
@@ -1625,6 +1714,7 @@ impl Gui {
             Status::Complete => "Download complete".to_string(),
             Status::Error => "Download failed".to_string(),
             Status::Merging => "Merging video and audio".to_string(),
+            Status::Extracting => "Extracting".to_string(),
             Status::Paused => format!("Paused at {:.0}%", f * 100.0),
             Status::Waiting => "Waiting to start".to_string(),
             Status::Active if it.size > 0 => format!("{:.0}%", f * 100.0),
@@ -1890,8 +1980,10 @@ mod tests {
         for (msgs, name, expect) in [
             (vec![Msg::ShowMore], "more-menu", "Quit (stop catching downloads)"),
             (vec![Msg::ShowSettings], "settings", "Connections per file"),
+            (vec![Msg::SettingsTab(SettingsTab::Archives)], "settings-archives", "Passwords to try"),
             (vec![Msg::SettingsTab(SettingsTab::General)], "settings-general", "Use hardware acceleration"),
             (vec![Msg::CloseModal, Msg::ShowAdd], "add", "Paste a link to a file, a video page or an .m3u8 stream."),
+            (vec![], "add-checksum", "Checksum (optional): MD5, SHA-1 or SHA-256"),
         ] {
             apply(&mut g, msgs);
             let mut sim = simulate(&g);

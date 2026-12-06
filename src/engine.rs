@@ -4,7 +4,7 @@
 //! antarmuka (buka jendela, jendela progres, pesan, keluar).
 
 use crate::model::{self, Item, Kind, Settings, Status};
-use crate::{aria2, instance, jobs, platform, protocol, update, ws};
+use crate::{aria2, extract, instance, jobs, platform, protocol, update, ws};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -41,6 +41,29 @@ pub enum Event {
     },
     /// Installer pembaruan selesai diunduh dan diverifikasi (Windows).
     UpdateDownloaded(Result<PathBuf, String>),
+    /// Proses 7-Zip untuk ekstrak otomatis selesai.
+    ExtractDone {
+        id: String,
+        result: Result<Option<String>, String>,
+    },
+}
+
+fn job_done_event(id: String, result: Result<Option<String>, String>) -> Event {
+    Event::JobDone { id, result }
+}
+
+fn extract_done_event(id: String, result: Result<Option<String>, String>) -> Event {
+    Event::ExtractDone { id, result }
+}
+
+/// Ekstrak otomatis yang sedang berjalan untuk satu unduhan.
+struct ExtractJob {
+    archive: PathBuf,
+    stem: String,
+    /// Folder kerja 7-Zip (di folder temp), dipindah ke folder unduhan setelah berhasil.
+    work: PathBuf,
+    /// Indeks password yang sedang dicoba: 0 = tanpa password, lalu `settings.extract_passwords`.
+    attempt: usize,
 }
 
 /// Permintaan untuk antarmuka.
@@ -64,6 +87,7 @@ pub struct Engine {
     rx: async_channel::Receiver<Event>,
     ua: String,
     jobs: HashMap<String, jobs::Slot>,
+    extracts: HashMap<String, ExtractJob>,
     dirty: bool,
     last_save: Instant,
     next_update_check: Instant,
@@ -171,6 +195,12 @@ fn ytdlp_template(it: &Item) -> String {
     format!("{name}{res}.%(ext)s")
 }
 
+/// Folder kerja 7-Zip untuk ekstrak otomatis sebuah unduhan (di folder temp, satu drive dengan folder unduhan).
+fn extract_work_dir(it: &Item) -> PathBuf {
+    let temp = if it.temp_dir.is_empty() { Path::new(&it.dir).join(TEMP_DIR) } else { PathBuf::from(&it.temp_dir) };
+    temp.join(format!("{}-extract", it.id))
+}
+
 /// Pindahkan berkas yang sudah selesai dari folder temp ke folder unduhan. Folder temp ada di dalam folder
 /// unduhan (satu drive), jadi ini hanya ganti nama, bukan menyalin.
 fn move_to_final(path: &Path, dir: &Path) -> std::io::Result<PathBuf> {
@@ -202,6 +232,11 @@ impl Engine {
                     it.status = Status::Paused;
                 }
                 (Kind::Mkv, Status::Merging) => it.status = Status::Waiting,
+                // Ekstrak yang terputus saat aplikasi ditutup: unduhannya sendiri sudah lengkap.
+                (_, Status::Extracting) => {
+                    it.status = Status::Complete;
+                    let _ = std::fs::remove_dir_all(extract_work_dir(it));
+                }
                 _ => {}
             }
         }
@@ -258,6 +293,7 @@ impl Engine {
             rx,
             ua,
             jobs: HashMap::new(),
+            extracts: HashMap::new(),
             dirty: false,
             last_save: now,
             // Cek pembaruan sebentar setelah mulai (jangan memperlambat login), lalu sehari sekali: aplikasi
@@ -317,7 +353,7 @@ impl Engine {
         for id in ids {
             if let Some(slot) = self.jobs.remove(&id) {
                 if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
-                    it.status = Status::Paused;
+                    it.status = if it.status == Status::Extracting { Status::Complete } else { Status::Paused };
                 }
                 jobs::kill(&slot);
             }
@@ -379,6 +415,7 @@ impl Engine {
             Event::Remote(args) => self.run_args(args),
             Event::UpdateChecked { result, manual } => self.update_checked(result, manual),
             Event::UpdateDownloaded(result) => self.update_downloaded(result),
+            Event::ExtractDone { id, result } => self.extract_done(&id, result),
         }
     }
 
@@ -473,6 +510,7 @@ impl Engine {
             body: req.body.clone(),
             content_type: req.content_type.clone(),
             quality: req.quality.clone(),
+            checksum: req.checksum.clone(),
             ..Default::default()
         };
         let media_stem = if title.is_empty() || title == "download" { "video".to_string() } else { title.clone() };
@@ -522,6 +560,7 @@ impl Engine {
         out: Option<&str>,
         headers: &[(String, String)],
         conns: u32,
+        checksum: &str,
     ) -> Result<String, String> {
         let aria = self.aria.as_ref().ok_or_else(|| self.aria_error.clone().unwrap_or_default())?;
         let n = conns.clamp(1, 16).to_string();
@@ -533,6 +572,9 @@ impl Engine {
         });
         if let Some(o) = out {
             opts["out"] = json!(o);
+        }
+        if !checksum.is_empty() {
+            opts["checksum"] = json!(checksum);
         }
         let gid = aria.call("aria2.addUri", vec![json!([url]), opts])?;
         gid.as_str().map(String::from).ok_or_else(|| "aria2 returned no gid".into())
@@ -547,14 +589,15 @@ impl Engine {
         match it.kind {
             Kind::Aria2 => {
                 let out = (it.fixed_name || !it.path.is_empty()).then(|| it.name.clone());
-                it.gids = vec![self.aria_add(&it.url, it.work_dir(), out.as_deref(), &it.headers, conns)?];
+                it.gids =
+                    vec![self.aria_add(&it.url, it.work_dir(), out.as_deref(), &it.headers, conns, &it.checksum)?];
             }
             Kind::Mkv => {
                 let parts = self.parts_dir(it);
                 std::fs::create_dir_all(&parts).map_err(|e| e.to_string())?;
                 let p = parts.to_string_lossy().into_owned();
-                let v = self.aria_add(&it.url, &p, Some("video"), &it.headers, conns)?;
-                let a = self.aria_add(&it.url2, &p, Some("audio"), &it.headers, conns)?;
+                let v = self.aria_add(&it.url, &p, Some("video"), &it.headers, conns, "")?;
+                let a = self.aria_add(&it.url2, &p, Some("audio"), &it.headers, conns, "")?;
                 it.gids = vec![v, a];
             }
             Kind::Ytdlp => {
@@ -613,7 +656,14 @@ impl Engine {
             cmd.arg("-o").arg(template);
         }
         cmd.arg("--").arg(&it.url);
-        Ok(jobs::Job { id: it.id.clone(), cmd, dir: it.dir.clone().into(), temp, output: None })
+        Ok(jobs::Job {
+            id: it.id.clone(),
+            cmd,
+            dir: it.dir.clone().into(),
+            temp,
+            output: None,
+            on_done: job_done_event,
+        })
     }
 
     fn curl_job(&self, it: &Item) -> Result<jobs::Job, String> {
@@ -639,7 +689,14 @@ impl Engine {
             .arg(it.work_dir())
             .args(["-O", "-J", "-w", "%{filename_effective}\n"])
             .arg(&it.url);
-        Ok(jobs::Job { id: it.id.clone(), cmd, dir: it.work_dir().into(), temp: vec![hfile, bfile], output: None })
+        Ok(jobs::Job {
+            id: it.id.clone(),
+            cmd,
+            dir: it.work_dir().into(),
+            temp: vec![hfile, bfile],
+            output: None,
+            on_done: job_done_event,
+        })
     }
 
     fn start_merge(&mut self, id: &str) {
@@ -656,7 +713,14 @@ impl Engine {
             .arg(parts.join("audio"))
             .args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"])
             .arg(&out);
-        let job = jobs::Job { id: id.to_string(), cmd, dir: dir.clone(), temp: vec![], output: Some(out) };
+        let job = jobs::Job {
+            id: id.to_string(),
+            cmd,
+            dir: dir.clone(),
+            temp: vec![],
+            output: Some(out),
+            on_done: job_done_event,
+        };
         let res = jobs::spawn(job, self.tx.clone());
         self.with_item(id, |it| match &res {
             Ok(_) => {
@@ -773,6 +837,126 @@ impl Engine {
         if self.settings.notify {
             platform::notify("Download complete", &it.name, Some(&it.dir));
         }
+        self.maybe_extract(id);
+    }
+
+    // ---------- ekstrak otomatis ----------
+
+    /// Mulai ekstrak bila unduhan ini arsip dan volume lain dari set yang sama (bila ada) sudah selesai semua.
+    fn maybe_extract(&mut self, id: &str) {
+        if !self.settings.auto_extract {
+            return;
+        }
+        let Some(it) = self.item(id) else { return };
+        let Some(arc) = extract::archive_of(&it.name) else { return };
+        let same_set = |o: &Item| {
+            o.dir == it.dir && extract::archive_of(&o.name).is_some_and(|a| a.first.eq_ignore_ascii_case(&arc.first))
+        };
+        // Tunggu volume yang masih diunduh; jangan ulangi set yang sedang atau sudah diekstrak.
+        if self.items.iter().any(|o| same_set(o) && (o.status != Status::Complete || !o.extracted.is_empty())) {
+            return;
+        }
+        let archive = Path::new(&it.dir).join(&arc.first);
+        if !archive.is_file() {
+            return; // volume pertama belum ada (mis. diunduh belakangan)
+        }
+        let job = ExtractJob { archive, stem: arc.stem, work: extract_work_dir(it), attempt: 0 };
+        self.run_extract(id, job);
+    }
+
+    fn run_extract(&mut self, id: &str, job: ExtractJob) {
+        let Some(seven) = extract::seven_zip() else {
+            eprintln!("kara-dm: 7-Zip not found, {} is not extracted", job.archive.display());
+            return;
+        };
+        let password = match job.attempt {
+            0 => "",
+            n => self.settings.extract_passwords.get(n - 1).map(String::as_str).unwrap_or(""),
+        };
+        let _ = std::fs::remove_dir_all(&job.work);
+        let spawned = std::fs::create_dir_all(&job.work).map_err(|e| e.to_string()).and_then(|()| {
+            let cmd = extract::command(&seven, &job.archive, &job.work, password);
+            let j = jobs::Job {
+                id: id.to_string(),
+                cmd,
+                dir: job.work.clone(),
+                temp: vec![],
+                output: None,
+                on_done: extract_done_event,
+            };
+            jobs::spawn(j, self.tx.clone())
+        });
+        match spawned {
+            Ok(slot) => {
+                self.jobs.insert(id.to_string(), slot);
+                self.extracts.insert(id.to_string(), job);
+                self.with_item(id, |it| {
+                    it.status = Status::Extracting;
+                    it.error.clear();
+                });
+            }
+            Err(e) => {
+                self.with_item(id, |it| it.error = format!("Could not extract: {e}"));
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn extract_done(&mut self, id: &str, result: Result<Option<String>, String>) {
+        self.jobs.remove(id);
+        let Some(mut job) = self.extracts.remove(id) else { return };
+        let Some(it) = self.item(id).cloned() else {
+            let _ = std::fs::remove_dir_all(&job.work); // unduhan dihapus saat sedang diekstrak
+            return;
+        };
+        let outcome = match result {
+            Ok(_) => extract::finish(&job.work, Path::new(&it.dir), &job.stem).map_err(|e| e.to_string()),
+            Err(e) if extract::wrong_password(&e) && job.attempt < self.settings.extract_passwords.len() => {
+                job.attempt += 1;
+                self.run_extract(id, job);
+                return;
+            }
+            Err(e) if extract::wrong_password(&e) => {
+                Err("it needs a password; add it in Settings → Archives and try again".to_string())
+            }
+            Err(e) => Err(e),
+        };
+        if outcome.is_err() {
+            let _ = std::fs::remove_dir_all(&job.work);
+        }
+        self.with_item(id, |it| {
+            it.status = Status::Complete;
+            match &outcome {
+                Ok(p) => it.extracted = p.to_string_lossy().into_owned(),
+                Err(e) => it.error = format!("Could not extract: {e}"),
+            }
+        });
+        if self.settings.notify {
+            match &outcome {
+                Ok(p) => {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    platform::notify("Extracted", &name, Some(&it.dir));
+                }
+                Err(e) => platform::notify("Could not extract", &format!("{}: {e}", it.name), None),
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Ekstrak ulang secara manual (menu "Extract"), mis. setelah menambah password.
+    pub fn extract(&mut self, id: &str) {
+        let Some(it) = self.item(id) else { return };
+        if it.status != Status::Complete {
+            return;
+        }
+        let Some(arc) = extract::archive_of(&it.name) else { return };
+        let job = ExtractJob {
+            archive: Path::new(&it.dir).join(&arc.first),
+            stem: arc.stem,
+            work: extract_work_dir(it),
+            attempt: 0,
+        };
+        self.run_extract(id, job);
     }
 
     // ---------- status dari aria2 ----------
@@ -787,7 +971,7 @@ impl Engine {
             if it.gids.is_empty() || matches!(it.kind, Kind::Ytdlp | Kind::Curl) {
                 continue;
             }
-            if matches!(it.status, Status::Complete | Status::Merging) {
+            if matches!(it.status, Status::Complete | Status::Merging | Status::Extracting) {
                 continue;
             }
             let old = it.status;
@@ -943,7 +1127,10 @@ impl Engine {
     pub fn resume(&mut self, ids: &[String]) {
         for id in ids {
             let Some(mut it) = self.item(id).cloned() else { continue };
-            if matches!(it.status, Status::Complete | Status::Active | Status::Waiting | Status::Merging) {
+            if matches!(
+                it.status,
+                Status::Complete | Status::Extracting | Status::Active | Status::Waiting | Status::Merging
+            ) {
                 continue;
             }
             let aria = self.aria.clone();
@@ -1105,6 +1292,7 @@ impl Engine {
             rx,
             ua: String::new(),
             jobs: HashMap::new(),
+            extracts: HashMap::new(),
             dirty: false,
             last_save: now,
             next_update_check: now + Duration::from_secs(3600),

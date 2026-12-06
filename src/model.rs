@@ -61,6 +61,10 @@ pub struct Settings {
     /// Gambar jendela dengan GPU (wgpu) alih-alih renderer software (tiny-skia). GPU memungkinkan efek kaca
     /// yang lebih berat tapi memakan jauh lebih banyak RAM; berlaku setelah aplikasi dibuka ulang.
     pub hardware_acceleration: bool,
+    /// Arsip (zip, 7z, rar, tar, set multi-part) diekstrak otomatis dengan 7-Zip setelah selesai diunduh.
+    pub auto_extract: bool,
+    /// Password yang dicoba berurutan untuk arsip terenkripsi (setelah tanpa password).
+    pub extract_passwords: Vec<String>,
 }
 
 impl Default for Settings {
@@ -77,6 +81,8 @@ impl Default for Settings {
             check_updates: true,
             notified_version: String::new(),
             hardware_acceleration: false,
+            auto_extract: true,
+            extract_passwords: vec![],
         }
     }
 }
@@ -124,13 +130,15 @@ pub enum Status {
     Active,
     Paused,
     Merging,
+    /// Sudah selesai diunduh; arsipnya sedang diekstrak.
+    Extracting,
     Complete,
     Error,
 }
 
 impl Status {
     pub fn finished(self) -> bool {
-        self == Status::Complete
+        matches!(self, Status::Complete | Status::Extracting)
     }
 }
 
@@ -182,6 +190,12 @@ pub struct Item {
     /// Kualitas yt-dlp pilihan ekstensi (kosong = terbaik); disimpan agar "coba lagi" memakai pilihan yang sama.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub quality: String,
+    /// Checksum yang diharapkan dalam format opsi `checksum` aria2 (mis. `sha-256=ab12…`); kosong = tidak dicek.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub checksum: String,
+    /// Folder atau berkas hasil ekstrak otomatis, bila arsip ini sudah diekstrak.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub extracted: String,
 }
 
 pub fn now() -> u64 {
@@ -285,4 +299,60 @@ pub fn fmt_date(t: u64) -> String {
     chrono::DateTime::from_timestamp(t as i64, 0)
         .map(|d| d.with_timezone(&chrono::Local).format("%d-%m-%Y %H:%M").to_string())
         .unwrap_or_default()
+}
+
+/// Checksum yang ditempel pengguna jadi opsi `checksum` aria2 (`md5=…`, `sha-1=…`, `sha-256=…`, `sha-512=…`).
+/// Menerima hex saja (jenisnya dari panjang), `SHA256: hex`, `sha-256=hex`, atau keluaran `sha256sum`
+/// (`hex  nama-berkas`). Kosong = tanpa cek.
+pub fn parse_checksum(input: &str) -> Result<String, String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    let algo_of_len = |n: usize| match n {
+        32 => Some("md5"),
+        40 => Some("sha-1"),
+        64 => Some("sha-256"),
+        128 => Some("sha-512"),
+        _ => None,
+    };
+    let tokens: Vec<&str> =
+        s.split(|c: char| c == ':' || c == '=' || c.is_whitespace()).filter(|t| !t.is_empty()).collect();
+    let named = tokens.iter().find_map(|t| match t.to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+        "md5" => Some("md5"),
+        "sha1" => Some("sha-1"),
+        "sha256" => Some("sha-256"),
+        "sha512" => Some("sha-512"),
+        _ => None,
+    });
+    let Some((hex, algo)) = tokens
+        .iter()
+        .filter(|t| t.chars().all(|c| c.is_ascii_hexdigit()))
+        .find_map(|t| algo_of_len(t.len()).map(|a| (t.to_ascii_lowercase(), a)))
+    else {
+        return Err("Paste an MD5, SHA-1, SHA-256 or SHA-512 checksum (hexadecimal).".into());
+    };
+    match named {
+        Some(n) if n != algo => Err(format!("That is not a valid {} checksum (wrong length).", n.to_uppercase())),
+        _ => Ok(format!("{algo}={hex}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksums_in_common_forms() {
+        let sha256 = "9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08";
+        let want = format!("sha-256={}", sha256.to_ascii_lowercase());
+        assert_eq!(parse_checksum("").unwrap(), "");
+        assert_eq!(parse_checksum(sha256).unwrap(), want);
+        assert_eq!(parse_checksum(&format!("SHA256: {sha256}")).unwrap(), want);
+        assert_eq!(parse_checksum(&format!("sha-256={sha256}")).unwrap(), want);
+        assert_eq!(parse_checksum(&format!("{sha256}  file.iso")).unwrap(), want);
+        assert_eq!(parse_checksum("d41d8cd98f00b204e9800998ecf8427e").unwrap(), "md5=d41d8cd98f00b204e9800998ecf8427e");
+        assert!(parse_checksum(&format!("md5:{sha256}")).is_err());
+        assert!(parse_checksum("not a hash").is_err());
+    }
 }

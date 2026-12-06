@@ -33,6 +33,8 @@ pub struct Request {
     /// Kualitas yt-dlp yang sudah divalidasi (lihat [`quality`]); kosong = terbaik.
     pub quality: String,
     pub batch: bool,
+    /// Checksum dari dialog "Add download" (lihat [`crate::model::parse_checksum`]); tidak dikirim ekstensi.
+    pub checksum: String,
 }
 
 impl Request {

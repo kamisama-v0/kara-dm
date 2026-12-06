@@ -8,6 +8,7 @@
 │  popup / options                │            │ gui.rs       iced windows (daemon; tray on Windows)    │
 └─────────────────────────────────┘            │ aria2.rs ──► aria2c (child, JSON-RPC 127.0.0.1:random) │
                                                │ jobs.rs  ──► yt-dlp · curl · ffmpeg (child processes)  │
+                                               │ extract.rs   archive sets, 7-Zip (auto-extract)        │
                                                │ platform.rs  folders, private files, tools, notify     │
                                                └────────────────────────────────────────────────────────┘
 ```

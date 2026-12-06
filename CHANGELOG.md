@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Archives are extracted automatically when they finish (Settings → Archives): zip, 7z, rar, tar and multi-part
+  sets (`.part1.rar`, `.7z.001`, `.zip.001`, `.r00`, `.z01`), once every part is downloaded. A single item is placed
+  next to the archive, several items go into a folder named after it; the archive is kept. Encrypted archives are
+  tried with the passwords listed in the settings. Right-click a finished archive → Extract to run it again. Uses
+  7-Zip: the bundled copy, an installed 7-Zip (also 7-Zip-Zstandard) on Windows, or `7zz`/`7z` on Linux.
+- "Add download" takes an optional checksum (MD5, SHA-1, SHA-256 or SHA-512; plain hex, `SHA256: …` or
+  `sha256sum` output). aria2 checks the file and the download fails if it does not match.
+
+### Changed
+- When no download is running, Kara DM reads the full aria2 queue only when it changes (or every 10 seconds)
+  instead of every second.
+
 ## [0.4.0] - 2026-10-29
 
 ### Added

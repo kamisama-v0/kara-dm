@@ -15,6 +15,7 @@
 
 mod aria2;
 mod engine;
+mod extract;
 mod gui;
 mod instance;
 mod jobs;

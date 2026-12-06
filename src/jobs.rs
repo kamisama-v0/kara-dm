@@ -19,6 +19,8 @@ pub struct Job {
     pub temp: Vec<PathBuf>,
     /// Path hasil kalau perintah tidak mencetaknya.
     pub output: Option<PathBuf>,
+    /// Kejadian yang dikirim saat proses selesai (bawaan: [`Event::JobDone`]).
+    pub on_done: fn(String, Result<Option<String>, String>) -> Event,
 }
 
 pub fn write_temp(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<PathBuf> {
@@ -98,7 +100,7 @@ pub fn spawn(mut job: Job, tx: async_channel::Sender<Event>) -> Result<Slot, Str
             Some(Err(e)) => Err(e.to_string()),
             None => Err("stopped".into()),
         };
-        let _ = tx.send_blocking(Event::JobDone { id: job.id, result });
+        let _ = tx.send_blocking((job.on_done)(job.id, result));
     });
     Ok(slot)
 }

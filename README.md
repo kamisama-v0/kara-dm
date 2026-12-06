@@ -39,6 +39,8 @@ It is also compatible with the browser extension of [Neat Download Manager](http
   logged-in and protected downloads work. If kara-dm is not running, the browser keeps the download.
 - **Video**: a "Download video" button on top of players, HLS (`.m3u8`) and DASH (`.mpd`) streams, and
   "this page's video" for YouTube, Vimeo, X and more via [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+- **Archives**: zip, 7z and rar (also multi-part and password-protected) are extracted when they finish, with
+  [7-Zip](https://7-zip.org/); paste a checksum when adding a download to have it verified.
 - **Organised**: categories (video, music, archives, documents, programs, images), history, open file/folder.
 - **Private by design**: everything stays on your computer. The extension only talks to `127.0.0.1`; kara-dm
   only accepts connections from browser extensions; no telemetry.
@@ -101,7 +103,8 @@ Source and details: [extension/](extension/).
 browser + Kara DM extension ── ws://127.0.0.1:10007 ──► kara-dm ── JSON-RPC (127.0.0.1, random port + token) ──► aria2
                                                            ├── yt-dlp   HLS/DASH and site videos
                                                            ├── ffmpeg   merge separate video + audio
-                                                           └── curl     downloads that need a POST request
+                                                           ├── curl     downloads that need a POST request
+                                                           └── 7-Zip    extract finished archives
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and the wire format in [docs/PROTOCOL.md](docs/PROTOCOL.md).

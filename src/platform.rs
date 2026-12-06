@@ -105,19 +105,23 @@ pub fn bundled_tool(name: &str) -> Option<PathBuf> {
 /// Perintah untuk alat bantu (aria2c, yt-dlp, ffmpeg, curl). Di Windows dipakai salinan yang dibundel bila ada,
 /// dan tidak memunculkan jendela konsol.
 pub fn tool(name: &str) -> Command {
+    match bundled_tool(name) {
+        Some(p) if cfg!(windows) => command(p),
+        _ => command(name),
+    }
+}
+
+/// Perintah untuk program `program`; di Windows tanpa jendela konsol.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut c = match bundled_tool(name) {
-            Some(p) => Command::new(p),
-            None => Command::new(name),
-        };
         c.creation_flags(CREATE_NO_WINDOW);
-        c
     }
-    #[cfg(not(windows))]
-    Command::new(name)
+    c
 }
 
 fn in_path(file: &str) -> bool {
