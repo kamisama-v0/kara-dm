@@ -57,6 +57,15 @@ jobs:
           curl -fsSL -o ffmpeg.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/$tag/$name.zip"
           echo "638dd2a073cc1838cb668e736a822a1a58a3ca5405a109b0eca41c5ee03ec9a1  ffmpeg.zip" | sha256sum -c
           unzip -q ffmpeg.zip && mkdir -p dist/windows && mv "$name" dist/windows/ffmpeg
+      - name: 7-Zip untuk Windows (rilis resmi ip7z/7zip, checksum diverifikasi)
+        run: |
+          v=26.06
+          curl -fsSL -o 7z-x64.exe "https://github.com/ip7z/7zip/releases/download/$v/7z${v/./}-x64.exe"
+          echo "9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec  7z-x64.exe" | sha256sum -c
+          # Installer resmi = arsip 7z SFX: dibongkar dengan 7-Zip bawaan runner, tanpa dipasang. 7z.exe butuh
+          # 7z.dll (format rar dll. ada di sana); 7za/7zr berdiri sendiri tapi tanpa RAR.
+          7z x -y -odist/windows/7zip 7z-x64.exe 7z.exe 7z.dll License.txt
+          test -f dist/windows/7zip/7z.exe && test -f dist/windows/7zip/7z.dll
       - name: Bundle
         run: bash packaging/windows/bundle.sh
       - name: Self-test bundel (PATH minimal)
@@ -67,6 +76,10 @@ jobs:
           $p = Start-Process -FilePath dist\windows\kara-dm\kara-dm.exe -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow -RedirectStandardOutput selftest.txt
           Get-Content selftest.txt
           if ($p.ExitCode -ne 0) { throw "selftest gagal: $($p.ExitCode)" }
+          # Runner punya 7-Zip terpasang di Program Files; pastikan yang dipakai salinan di dalam bundel.
+          if (-not (Select-String -Path selftest.txt -Pattern '7-Zip: OK .*kara-dm\\7z\\7z\.exe' -Quiet)) {
+            throw "7-Zip bundel tidak terpakai"
+          }
       - name: Portable zip
         shell: pwsh
         run: |

@@ -12,6 +12,7 @@ All notable changes to this project are documented here. The format follows
   next to the archive, several items go into a folder named after it; the archive is kept. Encrypted archives are
   tried with the passwords listed in the settings. Right-click a finished archive → Extract to run it again. Uses
   7-Zip: the bundled copy, an installed 7-Zip (also 7-Zip-Zstandard) on Windows, or `7zz`/`7z` on Linux.
+- 7-Zip 26.06 is bundled with the Windows build (in the `7z` folder) and the Flatpak, and `--selftest` reports it.
 - "Add download" takes an optional checksum (MD5, SHA-1, SHA-256 or SHA-512; plain hex, `SHA256: …` or
   `sha256sum` output). aria2 checks the file and the download fails if it does not match.
 

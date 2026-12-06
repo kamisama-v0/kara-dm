@@ -66,6 +66,20 @@ modules:
         url: https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp
         sha256: 1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6
 
+  # 7-Zip resmi (7zz statis, termasuk RAR) untuk ekstrak otomatis; di sandbox 7-Zip milik sistem tidak terlihat.
+  - name: 7zip
+    only-arches:
+      - x86_64
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 7zz /app/bin/7zz
+      - install -Dm644 License.txt /app/share/licenses/io.github.kamisama_v0.KaraDM/7-zip/License.txt
+    sources:
+      - type: archive
+        url: https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz
+        sha256: 2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e
+        strip-components: 0
+
   - name: kara-dm
     buildsystem: simple
     build-options:

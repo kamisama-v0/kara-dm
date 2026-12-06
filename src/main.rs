@@ -112,6 +112,14 @@ fn selftest() -> ExitCode {
     for t in ["yt-dlp", "ffmpeg", "curl"] {
         println!("{t}: {}", if platform::has_tool(t) { "found" } else { "missing (related features off)" });
     }
+    // 7-Zip dijalankan sungguhan (`7z i` = daftar format), agar salinan yang rusak atau tanpa 7z.dll ketahuan.
+    match extract::seven_zip() {
+        Some(p) if platform::command(&p).arg("i").output().is_ok_and(|o| o.status.success()) => {
+            println!("7-Zip: OK {}", p.display())
+        }
+        Some(p) => println!("7-Zip: FAILED to run {}", p.display()),
+        None => println!("7-Zip: missing (auto-extract off)"),
+    }
     println!("download folder: {}", Settings::default().dir().display());
     if let Ok(a) = aria {
         a.shutdown();
