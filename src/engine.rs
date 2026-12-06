@@ -85,18 +85,44 @@ const STATUS_KEYS: [&str; 9] = [
     "errorMessage",
 ];
 
+/// Isi antrean aria2 dari `getGlobalStat`: (aktif, menunggu termasuk dijeda, berhenti).
+type QueueShape = (u64, u64, u64);
+
+fn queue_shape(stat: &Value) -> QueueShape {
+    (num(stat, "numActive"), num(stat, "numWaiting"), num(stat, "numStopped"))
+}
+
+/// Selama tidak ada unduhan aktif dan isi antrean tidak berubah, daftar lengkap (dengan `files` dan `bitfield`
+/// tiap unduhan) tidak perlu dibaca tiap detik: cukup `getGlobalStat` yang murah. Sesekali tetap dibaca penuh
+/// untuk menangkap perubahan yang tidak menggeser jumlahnya (mis. aria2 dijalankan ulang dengan GID baru).
+const IDLE_FULL_POLL: Duration = Duration::from_secs(10);
+
+fn needs_full_poll(shape: QueueShape, last: Option<QueueShape>, since_full: Duration) -> bool {
+    shape.0 > 0 || last != Some(shape) || since_full >= IDLE_FULL_POLL
+}
+
 fn poll(aria: Arc<aria2::Aria2>, tx: async_channel::Sender<Event>) {
     let mut keys: Vec<Value> = STATUS_KEYS.iter().map(|k| json!(k)).collect();
     keys.push(json!("files"));
     let keys = Value::Array(keys);
+    let mut last: Option<QueueShape> = None;
+    let mut last_full = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(1000));
+        let Ok(stat) = aria.call("aria2.getGlobalStat", vec![]) else { continue };
+        let shape = queue_shape(&stat);
+        if !needs_full_poll(shape, last, last_full.elapsed()) {
+            continue;
+        }
         let calls = [
             ("aria2.tellActive", vec![keys.clone()]),
             ("aria2.tellWaiting", vec![json!(0), json!(1000), keys.clone()]),
             ("aria2.tellStopped", vec![json!(0), json!(1000), keys.clone()]),
         ];
         let Ok(res) = aria.multicall(&calls) else { continue };
+        // Dicatat hanya setelah daftar lengkap terbaca, agar perubahan tidak terlewat bila pembacaan gagal.
+        last = Some(shape);
+        last_full = Instant::now();
         let mut map = HashMap::new();
         for list in res.into_iter().flatten() {
             for s in list.as_array().cloned().unwrap_or_default() {
@@ -1092,6 +1118,18 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_queue_skips_full_poll_until_it_changes() {
+        let idle = queue_shape(&json!({"numActive": "0", "numWaiting": "2", "numStopped": "1"}));
+        assert_eq!(idle, (0, 2, 1));
+        let short = Duration::from_secs(1);
+        assert!(needs_full_poll(idle, None, short), "first poll reads everything");
+        assert!(!needs_full_poll(idle, Some(idle), short), "nothing changed: skip");
+        assert!(needs_full_poll(idle, Some(idle), IDLE_FULL_POLL), "periodic full read");
+        assert!(needs_full_poll((0, 3, 1), Some(idle), short), "queue changed");
+        assert!(needs_full_poll((1, 2, 1), Some((1, 2, 1)), short), "active downloads: every second");
+    }
 
     #[test]
     fn ytdlp_names_carry_title_and_resolution() {
