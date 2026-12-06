@@ -58,6 +58,13 @@ pub struct Settings {
     pub check_updates: bool,
     /// Versi terakhir yang sudah diberitahukan lewat notifikasi (tidak diulang tiap kali aplikasi mulai).
     pub notified_version: String,
+    /// Gambar jendela dengan GPU (wgpu) alih-alih renderer software (tiny-skia). GPU memungkinkan efek kaca
+    /// yang lebih berat tapi memakan jauh lebih banyak RAM; berlaku setelah aplikasi dibuka ulang.
+    pub hardware_acceleration: bool,
+    /// Arsip (zip, 7z, rar, tar, set multi-part) diekstrak otomatis dengan 7-Zip setelah selesai diunduh.
+    pub auto_extract: bool,
+    /// Password yang dicoba berurutan untuk arsip terenkripsi (setelah tanpa password).
+    pub extract_passwords: Vec<String>,
 }
 
 impl Default for Settings {
@@ -73,6 +80,9 @@ impl Default for Settings {
             autostart_asked: false,
             check_updates: true,
             notified_version: String::new(),
+            hardware_acceleration: false,
+            auto_extract: true,
+            extract_passwords: vec![],
         }
     }
 }
@@ -120,23 +130,15 @@ pub enum Status {
     Active,
     Paused,
     Merging,
+    /// Sudah selesai diunduh; arsipnya sedang diekstrak.
+    Extracting,
     Complete,
     Error,
 }
 
 impl Status {
-    pub fn label(self) -> &'static str {
-        match self {
-            Status::Waiting => "Antre",
-            Status::Active => "Mengunduh",
-            Status::Paused => "Dijeda",
-            Status::Merging => "Menggabung",
-            Status::Complete => "Selesai",
-            Status::Error => "Gagal",
-        }
-    }
     pub fn finished(self) -> bool {
-        self == Status::Complete
+        matches!(self, Status::Complete | Status::Extracting)
     }
 }
 
@@ -188,6 +190,12 @@ pub struct Item {
     /// Kualitas yt-dlp pilihan ekstensi (kosong = terbaik); disimpan agar "coba lagi" memakai pilihan yang sama.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub quality: String,
+    /// Checksum yang diharapkan dalam format opsi `checksum` aria2 (mis. `sha-256=ab12…`); kosong = tidak dicek.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub checksum: String,
+    /// Folder atau berkas hasil ekstrak otomatis, bila arsip ini sudah diekstrak.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub extracted: String,
 }
 
 pub fn now() -> u64 {
@@ -226,35 +234,32 @@ impl Item {
     }
 }
 
-pub const CATEGORIES: [(&str, &str, &str); 10] = [
-    ("all", "Semua unduhan", "folder-download-symbolic"),
-    ("unfinished", "Belum selesai", "media-playback-start-symbolic"),
-    ("finished", "Selesai", "object-select-symbolic"),
-    ("Video", "Video", "video-x-generic-symbolic"),
-    ("Musik", "Musik", "audio-x-generic-symbolic"),
-    ("Arsip", "Arsip", "package-x-generic-symbolic"),
-    ("Dokumen", "Dokumen", "x-office-document-symbolic"),
-    ("Program", "Program", "application-x-executable-symbolic"),
-    ("Gambar", "Gambar", "image-x-generic-symbolic"),
-    ("Lainnya", "Lainnya", "text-x-generic-symbolic"),
+/// (kunci, label) untuk sidebar: filter status lalu kategori jenis berkas (kunci = hasil `category()`).
+pub const CATEGORIES: [(&str, &str); 10] = [
+    ("all", "All downloads"),
+    ("unfinished", "Unfinished"),
+    ("finished", "Finished"),
+    ("Video", "Video"),
+    ("Music", "Music"),
+    ("Archives", "Archives"),
+    ("Documents", "Documents"),
+    ("Programs", "Programs"),
+    ("Images", "Images"),
+    ("Other", "Other"),
 ];
 
 pub fn category(name: &str) -> &'static str {
     let ext = crate::protocol::ext_of(name).unwrap_or_default();
     match ext.as_str() {
         "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "m4v" | "ts" | "mpg" | "mpeg" | "3gp" => "Video",
-        "mp3" | "m4a" | "aac" | "flac" | "ogg" | "opus" | "wav" | "wma" | "weba" => "Musik",
-        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "tgz" | "iso" | "img" | "dmg" => "Arsip",
+        "mp3" | "m4a" | "aac" | "flac" | "ogg" | "opus" | "wav" | "wma" | "weba" => "Music",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "tgz" | "iso" | "img" | "dmg" => "Archives",
         "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "txt" | "epub" | "csv"
-        | "md" | "vtt" | "srt" => "Dokumen",
-        "exe" | "msi" | "deb" | "rpm" | "appimage" | "apk" | "pkg" | "sh" | "jar" | "run" => "Program",
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "svg" | "bmp" | "tif" | "tiff" | "heic" | "avif" => "Gambar",
-        _ => "Lainnya",
+        | "md" | "vtt" | "srt" => "Documents",
+        "exe" | "msi" | "deb" | "rpm" | "appimage" | "apk" | "pkg" | "sh" | "jar" | "run" => "Programs",
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "svg" | "bmp" | "tif" | "tiff" | "heic" | "avif" => "Images",
+        _ => "Other",
     }
-}
-
-pub fn category_icon(cat: &str) -> &'static str {
-    CATEGORIES.iter().find(|c| c.0 == cat).map(|c| c.2).unwrap_or("text-x-generic-symbolic")
 }
 
 pub fn load_history(path: &Path) -> Vec<Item> {
@@ -283,16 +288,71 @@ pub fn fmt_speed(b: u64) -> String {
 pub fn fmt_eta(s: Option<u64>) -> String {
     match s {
         None => String::new(),
-        Some(s) if s >= 3600 => format!("{} jam {} mnt", s / 3600, s % 3600 / 60),
-        Some(s) if s >= 60 => format!("{} mnt {} dtk", s / 60, s % 60),
-        Some(s) => format!("{s} dtk"),
+        Some(s) if s >= 3600 => format!("{} h {} min", s / 3600, s % 3600 / 60),
+        Some(s) if s >= 60 => format!("{} min {} s", s / 60, s % 60),
+        Some(s) => format!("{s} s"),
     }
 }
 
 pub fn fmt_date(t: u64) -> String {
-    // Tanggal lokal lewat GLib agar zona waktu benar.
-    gtk::glib::DateTime::from_unix_local(t as i64)
-        .and_then(|d| d.format("%d-%m-%Y %H:%M"))
-        .map(|s| s.to_string())
+    // Tanggal lokal (zona waktu sistem).
+    chrono::DateTime::from_timestamp(t as i64, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%d-%m-%Y %H:%M").to_string())
         .unwrap_or_default()
+}
+
+/// Checksum yang ditempel pengguna jadi opsi `checksum` aria2 (`md5=…`, `sha-1=…`, `sha-256=…`, `sha-512=…`).
+/// Menerima hex saja (jenisnya dari panjang), `SHA256: hex`, `sha-256=hex`, atau keluaran `sha256sum`
+/// (`hex  nama-berkas`). Kosong = tanpa cek.
+pub fn parse_checksum(input: &str) -> Result<String, String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    let algo_of_len = |n: usize| match n {
+        32 => Some("md5"),
+        40 => Some("sha-1"),
+        64 => Some("sha-256"),
+        128 => Some("sha-512"),
+        _ => None,
+    };
+    let tokens: Vec<&str> =
+        s.split(|c: char| c == ':' || c == '=' || c.is_whitespace()).filter(|t| !t.is_empty()).collect();
+    let named = tokens.iter().find_map(|t| match t.to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+        "md5" => Some("md5"),
+        "sha1" => Some("sha-1"),
+        "sha256" => Some("sha-256"),
+        "sha512" => Some("sha-512"),
+        _ => None,
+    });
+    let Some((hex, algo)) = tokens
+        .iter()
+        .filter(|t| t.chars().all(|c| c.is_ascii_hexdigit()))
+        .find_map(|t| algo_of_len(t.len()).map(|a| (t.to_ascii_lowercase(), a)))
+    else {
+        return Err("Paste an MD5, SHA-1, SHA-256 or SHA-512 checksum (hexadecimal).".into());
+    };
+    match named {
+        Some(n) if n != algo => Err(format!("That is not a valid {} checksum (wrong length).", n.to_uppercase())),
+        _ => Ok(format!("{algo}={hex}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksums_in_common_forms() {
+        let sha256 = "9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08";
+        let want = format!("sha-256={}", sha256.to_ascii_lowercase());
+        assert_eq!(parse_checksum("").unwrap(), "");
+        assert_eq!(parse_checksum(sha256).unwrap(), want);
+        assert_eq!(parse_checksum(&format!("SHA256: {sha256}")).unwrap(), want);
+        assert_eq!(parse_checksum(&format!("sha-256={sha256}")).unwrap(), want);
+        assert_eq!(parse_checksum(&format!("{sha256}  file.iso")).unwrap(), want);
+        assert_eq!(parse_checksum("d41d8cd98f00b204e9800998ecf8427e").unwrap(), "md5=d41d8cd98f00b204e9800998ecf8427e");
+        assert!(parse_checksum(&format!("md5:{sha256}")).is_err());
+        assert!(parse_checksum("not a hash").is_err());
+    }
 }

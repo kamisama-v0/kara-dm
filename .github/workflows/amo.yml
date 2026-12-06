@@ -25,9 +25,9 @@ jobs:
       run:
         working-directory: extension
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: env.WEB_EXT_API_KEY != ''
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: env.WEB_EXT_API_KEY != ''
         with:
           node-version: 22
